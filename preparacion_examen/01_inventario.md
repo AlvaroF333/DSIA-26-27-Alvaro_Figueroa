@@ -65,54 +65,114 @@ erDiagram
 
 ## Pipeline (riguroso)
 
+Los colores y las formas siguen la leyenda de la chuleta. Cada caja dice qué hace y cada flecha qué dato pasa.
+
 ```mermaid
 flowchart LR
-    subgraph FUENTES[Fuentes]
-        TPV[TPV 120 tiendas]
-        ERP[ERP productos y costes]
-        CAL[Calendario comercial]
-        PROV[Proveedores lead time]
-        ECOM[E-commerce pedidos]
-        INV[Inventario movimientos]
+    subgraph F["① FUENTES"]
+        direction TB
+        TPV["<b>TPV 120 tiendas</b><br/>tickets: producto, tienda,<br/>unidades, importe"]
+        ECOM["<b>E-commerce</b><br/>pedidos y devoluciones"]
+        INV["<b>Inventario</b><br/>stock y movimientos<br/>entradas / salidas"]
+        ERP["<b>ERP</b><br/>productos, costes, compras"]
+        PROV["<b>Proveedores</b><br/>plazo de entrega, disponibilidad"]
+        CAL["<b>Calendario comercial</b><br/>festivos, campañas, promociones"]
     end
 
-    TPV --> BATCH[Ingesta batch diaria<br/>incremental por fecha]
-    ERP --> BATCH
-    CAL --> BATCH
-    PROV --> BATCH
-    ECOM --> STREAM[Ingesta streaming<br/>Kafka]
-    INV --> STREAM
+    subgraph I["② INGESTA"]
+        direction TB
+        IS["<b>Ingesta streaming</b><br/>Kafka, cada pocos minutos<br/>stock y pedidos web al momento"]
+        IB["<b>Ingesta batch</b><br/>job CLI diario 02:00, incremental<br/>solo los tickets y cambios del día"]
+    end
 
-    BATCH --> BRONZE[(Bronze<br/>datos tal cual, por fecha)]
-    STREAM --> BRONZE
-    BRONZE --> DQ{Calidad<br/>esquema, nulos, duplicados,<br/>ventas vs stock}
-    DQ -. KO .-> QUAR[(Cuarentena)]
-    QUAR -. corregido .-> REPRO[Reprocesamiento]
-    REPRO -.-> DQ
-    DQ -- OK --> SILVER[(Silver<br/>dedup, anulaciones restadas,<br/>tiendas + web unificadas)]
-    SILVER --> GOLD[(Gold<br/>ventas y stock por<br/>producto-tienda-día, KPIs)]
-    GOLD --> FC[Modelo previsión demanda<br/>batch diario]
-    FC --> GOLD
-    GOLD --> ENG[Motor de reposición<br/>stock + demanda en lead time<br/>vs punto de pedido]
-    STREAM -- stock intradía --> ENG
-    ENG --> REC[(Recomendaciones y alertas)]
-    REC --> API[API / publicación]
-    API --> ERPC[ERP compras<br/>pedido automático]
-    API --> DASH[Dashboard compras y tienda]
-    API --> AL[Alerta stock bajo umbral]
-    DASH -- aceptada / rechazada --> GOLD
+    subgraph R["③ RAW"]
+        BR[("<b>Bronze</b><br/>tickets, movimientos y maestros<br/>tal cual, partición por día")]
+    end
 
-    ORQ[Orquestador Airflow<br/>diario 03:00, reintentos] -.-> BATCH
-    ORQ -.-> DQ
-    ORQ -.-> SILVER
-    ORQ -.-> GOLD
-    ORQ -.-> FC
-    ORQ -.-> ENG
-    MON[Monitorización<br/>retrasos, filas KO, error previsión] -.-> STREAM
-    MON -.-> DQ
-    MON -.-> FC
-    MON -.-> ENG
+    subgraph Q["④ VALIDACIÓN Y CALIDAD"]
+        direction TB
+        CT{"<b>Contrato</b><br/>¿columnas y tipos<br/>de cada fuente?"}
+        DQ{"<b>Reglas</b><br/>unidades > 0, precio > 0,<br/>ticket_id único,<br/>producto y tienda existen"}
+        GT{"<b>Gate</b><br/>¿errores ≤ 5 %?"}
+        QU[("<b>Cuarentena</b><br/>tickets y movimientos KO<br/>+ motivo")]
+    end
+
+    subgraph T["⑤ TRANSFORMACIÓN"]
+        direction TB
+        SI[("<b>Silver</b><br/>sin duplicados, anulaciones restadas,<br/>tiendas + web en una tabla")]
+        GO[("<b>Gold</b><br/>ventas y stock por<br/>producto-tienda-día,<br/>cobertura, rotación, features")]
+    end
+
+    subgraph D["⑥ DECISIÓN"]
+        direction TB
+        ML["<b>Previsión de demanda</b><br/>unidades por producto-tienda<br/>para los próximos días"]
+        RU["<b>Motor de reposición</b><br/>si stock − demanda en plazo de entrega<br/>por debajo del stock de seguridad → pedir"]
+        RE[("<b>Recomendaciones y alertas</b><br/>cantidad, motivo, versión modelo")]
+    end
+
+    subgraph C["⑦ CONSUMO"]
+        direction TB
+        API["<b>API</b><br/>publica pedidos sugeridos"]
+        ERPC["<b>ERP compras</b><br/>crea el pedido al proveedor"]
+        DA["<b>Dashboard</b><br/>roturas, exceso, alertas"]
+        NO["<b>Alerta</b><br/>app del responsable de tienda"]
+    end
+
+    subgraph K["⑧ CONTROL"]
+        direction TB
+        OR["<b>Orquestador</b><br/>Airflow: ingesta → calidad → Silver<br/>→ Gold → previsión → reposición<br/>3 reintentos"]
+        MO["<b>Monitorización</b><br/>exit codes, metrics.json, logs,<br/>retraso de Kafka, error de previsión"]
+    end
+
+    TPV -- tickets del día --> IB
+    ERP -- maestros --> IB
+    PROV -- plazos --> IB
+    CAL -- campañas --> IB
+    ECOM -- pedidos web --> IS
+    INV -- movimientos de stock --> IS
+    IS -- eventos tal cual --> BR
+    IB -- ficheros tal cual --> BR
+    BR -- partición del día --> CT
+    CT -- esquema OK --> DQ
+    DQ -- filas válidas --> GT
+    DQ -. filas KO .-> QU
+    QU -. corregidas: reproceso .-> CT
+    GT -- "OK (exit 0)" --> SI
+    SI -- cruce ventas-stock-producto --> GO
+    GO -- histórico + calendario --> ML
+    ML -- demanda prevista --> RU
+    IS -- stock en tiempo real --> RU
+    GO -- plazo y stock de seguridad --> RU
+    RU -- pedidos sugeridos --> RE
+    RE --> API
+    API -- pedido automático --> ERPC
+    RE --> DA
+    RE -- stock bajo umbral --> NO
+    DA -. "aceptada / rechazada" .-> GO
+
+    OR -. lanza .-> IB
+    OR -. lanza .-> CT
+    OR -. lanza .-> SI
+    OR -. lanza .-> ML
+    OR -. lanza .-> RU
+    CT -. "KO (exit 2)" .-> MO
+    GT -. "KO (exit 1): no publica" .-> MO
+    MO -. vigila .-> IS
+    MO -. vigila .-> ML
+
+    classDef almacen fill:#dbeafe,stroke:#1e40af
+    classDef calidad fill:#fef3c7,stroke:#b45309
+    classDef decision fill:#fce7f3,stroke:#9d174d
+    classDef consumo fill:#dcfce7,stroke:#166534
+    classDef control fill:#e5e7eb,stroke:#374151
+    class BR,QU,SI,GO,RE almacen
+    class CT,DQ,GT calidad
+    class ML,RU decision
+    class API,ERPC,DA,NO consumo
+    class OR,MO control
 ```
+
+**Cómo lo cuento.** Las ventas de tienda se procesan una vez al día en un job batch incremental, porque la previsión es diaria. Los movimientos de stock y los pedidos web entran por streaming, porque una rotura hay que verla en el día. Todo se guarda sin tocar en Bronze. La validación pasa por contrato, reglas y gate; los tickets malos van a cuarentena. En Silver se eliminan los duplicados y se restan las anulaciones, y en Gold se cruzan ventas y stock por producto, tienda y día. Cada noche se prevé la demanda. El motor de reposición la compara con el stock actual y el plazo del proveedor, y crea el pedido en el ERP o avisa al responsable de tienda. Que el pedido se acepte o se rechace vuelve a Gold para medir el impacto.
 
 | Componente | Qué hace | Batch / Streaming | Rol |
 | --- | --- | --- | --- |

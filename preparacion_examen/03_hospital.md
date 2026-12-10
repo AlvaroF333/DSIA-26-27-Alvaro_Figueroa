@@ -76,52 +76,112 @@ erDiagram
 
 ```mermaid
 flowchart LR
-    subgraph H[Sistemas de los 4 hospitales]
-        HIS[HIS ingresos y altas]
-        URG[Urgencias llegadas y triaje]
-        CAMAS[Gestión de camas]
-        RRHH[RR. HH. turnos]
-        LAB[Laboratorio]
-        HISTO[Histórico y calendario]
+    subgraph F["① FUENTES (4 hospitales)"]
+        direction TB
+        HIS["<b>HIS</b><br/>ingresos, altas, episodios"]
+        URG["<b>Urgencias</b><br/>llegadas, triaje, esperas"]
+        CAM["<b>Gestión de camas</b><br/>cama libre / ocupada"]
+        RRHH["<b>RR. HH.</b><br/>turnos y personal disponible"]
+        LAB["<b>Laboratorio</b><br/>tiempos de procesamiento"]
+        HC["<b>Histórico y calendario</b><br/>demanda pasada, festivos"]
     end
 
-    HIS --> EVT[Ingesta de eventos<br/>Kafka]
-    URG --> EVT
-    CAMAS --> EVT
-    RRHH --> BATCH[Ingesta batch diaria]
-    LAB --> BATCH
-    HISTO --> BATCH
+    subgraph I["② INGESTA"]
+        direction TB
+        IS["<b>Ingesta de eventos</b><br/>Kafka, al momento<br/>ingresos, altas, llegadas, camas"]
+        IB["<b>Ingesta batch</b><br/>job diario incremental<br/>turnos, laboratorio, histórico"]
+    end
 
-    EVT --> BRONZE[(Bronze<br/>formato original de cada centro,<br/>acceso restringido)]
-    BATCH --> BRONZE
-    BRONZE --> DQ{Calidad + pseudonimización<br/>esquema, completitud, frescura}
-    DQ -. KO .-> QUAR[(Cuarentena)]
-    QUAR -. mapeo corregido .-> REPRO[Reprocesamiento]
-    REPRO -.-> DQ
-    DQ -- OK --> SILVER[(Silver<br/>modelo común de los 4 centros)]
-    SILVER --> GOLD[(Gold<br/>ocupación horaria, urgencias,<br/>recursos, KPIs)]
-    EVT --> RT[Procesador tiempo real<br/>ocupación y espera actuales]
-    RT --> GOLD
-    GOLD --> PRED[Modelo de previsión<br/>demanda urgencias y ocupación 24-72 h]
-    PRED --> GOLD
-    GOLD --> RULES[Motor de alertas<br/>umbrales + previsión]
-    RT --> RULES
-    RULES --> AL[(Alertas de planificación)]
-    AL --> NOTIF[Aviso a jefe de guardia,<br/>gestión de camas, RR. HH.]
-    GOLD --> DASH[Dashboards por centro y red]
-    AL --> DASH
-    NOTIF -- acción tomada --> GOLD
+    subgraph R["③ RAW"]
+        BR[("<b>Bronze</b><br/>formato original de cada centro<br/>acceso muy restringido")]
+    end
 
-    ORQ[Orquestador Airflow] -.-> BATCH
-    ORQ -.-> DQ
-    ORQ -.-> SILVER
-    ORQ -.-> GOLD
-    ORQ -.-> PRED
-    MON[Monitorización 24/7<br/>frescura, lag, errores, accesos] -.-> EVT
-    MON -.-> DQ
-    MON -.-> RT
-    MON -.-> PRED
+    subgraph Q["④ VALIDACIÓN, CALIDAD Y PRIVACIDAD"]
+        direction TB
+        CT{"<b>Contrato por centro</b><br/>¿campos y formato<br/>esperados?"}
+        PS["<b>Pseudonimización</b><br/>nombre y DNI → token,<br/>edad → grupo de edad"]
+        DQ{"<b>Reglas</b><br/>alta posterior al ingreso,<br/>cama existe, sin huecos de datos"}
+        GT{"<b>Gate</b><br/>¿datos completos<br/>de los 4 centros?"}
+        QU[("<b>Cuarentena</b><br/>registros KO + motivo")]
+    end
+
+    subgraph T["⑤ TRANSFORMACIÓN"]
+        direction TB
+        SI[("<b>Silver</b><br/>modelo común de los 4 centros:<br/>mismos códigos y horas")]
+        GO[("<b>Gold</b><br/>ocupación por hora y unidad,<br/>esperas en urgencias,<br/>personal por turno, KPIs")]
+        RTP["<b>Cálculo en tiempo real</b><br/>ocupación y espera actuales"]
+    end
+
+    subgraph D["⑥ DECISIÓN"]
+        direction TB
+        ML["<b>Previsión</b><br/>llegadas a urgencias y<br/>ocupación a 24-72 h"]
+        RU["<b>Motor de alertas</b><br/>ocupación prevista > 90 %<br/>o espera > umbral → alerta"]
+        RE[("<b>Alertas de planificación</b><br/>severidad, acción sugerida,<br/>versión del modelo")]
+    end
+
+    subgraph C["⑦ CONSUMO"]
+        direction TB
+        NO["<b>Aviso</b><br/>jefe de guardia, gestión de camas,<br/>RR. HH."]
+        DA["<b>Dashboard operativo</b><br/>por centro y de toda la red"]
+        US["<b>Responsable de planificación</b><br/>abre camas, refuerza turno.<br/>Nunca decide sobre el paciente"]
+    end
+
+    subgraph K["⑧ CONTROL"]
+        direction TB
+        OR["<b>Orquestador</b><br/>Airflow cada hora: calidad → Silver<br/>→ Gold → previsión, reintentos"]
+        MO["<b>Monitorización 24/7</b><br/>centro que deja de enviar datos,<br/>exit codes, drift, accesos"]
+    end
+
+    HIS -- ingresos y altas --> IS
+    URG -- llegadas --> IS
+    CAM -- estado de cama --> IS
+    RRHH -- turnos --> IB
+    LAB -- tiempos --> IB
+    HC -- histórico y festivos --> IB
+    IS -- eventos tal cual --> BR
+    IB -- ficheros tal cual --> BR
+    BR -- partición nueva --> CT
+    CT -- formato OK --> PS
+    PS -- datos sin identidad --> DQ
+    DQ -- filas válidas --> GT
+    DQ -. filas KO .-> QU
+    QU -. mapeo corregido: reproceso .-> CT
+    GT -- "OK (exit 0)" --> SI
+    SI -- cruce episodio-cama-hospital --> GO
+    IS -- eventos al momento --> RTP
+    RTP -- ocupación actual --> RU
+    GO -- histórico + festivos --> ML
+    ML -- demanda prevista --> RU
+    RU -- alerta --> RE
+    RE --> NO
+    RE --> DA
+    GO -- KPIs --> DA
+    NO --> US
+    DA --> US
+    US -. acción tomada .-> GO
+
+    OR -. lanza .-> IB
+    OR -. lanza .-> CT
+    OR -. lanza .-> SI
+    OR -. lanza .-> ML
+    CT -. "KO (exit 2)" .-> MO
+    GT -. "KO (exit 1): falta un centro" .-> MO
+    MO -. vigila .-> IS
+    MO -. vigila .-> ML
+
+    classDef almacen fill:#dbeafe,stroke:#1e40af
+    classDef calidad fill:#fef3c7,stroke:#b45309
+    classDef decision fill:#fce7f3,stroke:#9d174d
+    classDef consumo fill:#dcfce7,stroke:#166534
+    classDef control fill:#e5e7eb,stroke:#374151
+    class BR,QU,SI,GO,RE almacen
+    class CT,PS,DQ,GT calidad
+    class ML,RU decision
+    class NO,DA,US consumo
+    class OR,MO control
 ```
+
+**Cómo lo cuento.** Los ingresos, las altas, las llegadas a urgencias y los cambios de cama entran como eventos, porque la saturación hay que verla al momento. Los turnos, el laboratorio y el histórico entran en batch diario. Bronze guarda cada formato original con acceso restringido. Lo primero tras validar el contrato es **pseudonimizar**: a partir de ahí nadie ve nombres. Las reglas apartan los registros incoherentes a cuarentena, y el gate comprueba que han llegado datos de los cuatro centros. Silver traduce los cuatro formatos a uno común y Gold calcula la ocupación por hora. El modelo prevé la demanda a 24-72 horas. El motor de alertas la cruza con la ocupación en tiempo real y avisa al responsable de planificación, que decide abrir camas o reforzar turnos. El sistema no toma decisiones clínicas.
 
 | Componente | Qué hace | Batch / Streaming | Rol |
 | --- | --- | --- | --- |

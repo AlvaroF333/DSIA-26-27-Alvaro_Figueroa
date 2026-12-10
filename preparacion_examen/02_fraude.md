@@ -56,57 +56,119 @@ erDiagram
 
 ## Pipeline (riguroso, arquitectura híbrida)
 
-Aquí manda el **streaming**: la operación se puntúa antes de completarse. El batch mantiene perfiles y reentrena.
+Aquí manda el **streaming**: cada operación se puntúa antes de que se complete. La parte batch mantiene los perfiles de cliente y reentrena el modelo.
 
 ```mermaid
 flowchart LR
-    subgraph FUENTES[Fuentes]
-        CORE[Core bancario]
-        CARD[Tarjetas]
-        AUTH[Autenticación logins]
-        DEV[Dispositivos y geo]
-        CRM[CRM clientes]
-        HIST[Histórico antifraude]
+    subgraph F["① FUENTES"]
+        direction TB
+        CORE["<b>Core bancario</b><br/>transferencias y movimientos"]
+        CARD["<b>Tarjetas</b><br/>pagos y retiradas"]
+        AUTH["<b>Autenticación</b><br/>logins y cambios de clave"]
+        DEV["<b>Dispositivos y geo</b><br/>id de dispositivo, IP, ubicación"]
+        CRM["<b>CRM</b><br/>datos del cliente"]
+        HIST["<b>Histórico antifraude</b><br/>casos confirmados"]
     end
 
-    CORE --> BUS[Bus de eventos Kafka<br/>particionado por cliente]
-    CARD --> BUS
-    AUTH --> BUS
-    DEV --> BUS
-    CRM --> BATCH[Ingesta batch diaria / CDC]
-    HIST --> BATCH
+    subgraph I["② INGESTA"]
+        direction TB
+        IS["<b>Bus de eventos</b><br/>Kafka, partición por cliente<br/>cada operación en milisegundos"]
+        IB["<b>Ingesta batch</b><br/>job diario incremental (CDC)<br/>clientes y casos nuevos"]
+    end
 
-    BUS --> BRONZE[(Bronze<br/>eventos inmutables)]
-    BATCH --> BRONZE
-    BUS --> SP{Validación streaming<br/>esquema, dedup por id,<br/>orden por event_time}
-    SP -. KO .-> DLQ[(Cuarentena / dead-letter)]
-    DLQ -. reproceso .-> SP
-    SP -- OK --> ENR[Enriquecimiento<br/>perfil cliente y dispositivo]
-    GOLD -- perfiles --> ENR
-    ENR --> MOT[Motor de detección<br/>reglas + modelo de fraude]
-    MOT --> RES[(Resultados<br/>score, reglas, versión)]
-    RES --> ACT[Respuesta a la operación<br/>aprobar / pedir 2º factor / retener]
-    RES --> ALQ[Cola de alertas priorizadas]
-    ALQ --> CASE[Analistas antifraude]
-    CASE -- fraude sí / no --> GOLD
+    subgraph R["③ RAW"]
+        BR[("<b>Bronze</b><br/>todos los eventos tal cual<br/>inmutable, para auditoría")]
+    end
 
-    BRONZE --> DQ{Calidad batch}
-    DQ -. KO .-> DLQ
-    DQ -- OK --> SILVER[(Silver<br/>operaciones limpias y enriquecidas)]
-    SILVER --> GOLD[(Gold<br/>perfiles, KPIs,<br/>dataset entrenamiento)]
-    GOLD --> TRAIN[Reentrenamiento semanal]
-    TRAIN -- nueva versión --> MOT
-    GOLD --> DASH[Dashboard fraude y falsos positivos]
+    subgraph Q["④ VALIDACIÓN Y CALIDAD"]
+        direction TB
+        CT{"<b>Contrato</b><br/>¿campos obligatorios<br/>y tipos?"}
+        DQ{"<b>Reglas</b><br/>importe > 0, moneda válida,<br/>operacion_id no repetido,<br/>orden por hora del evento"}
+        QU[("<b>Cuarentena</b><br/>eventos KO + motivo")]
+    end
 
-    ORQ[Orquestador Airflow] -.-> BATCH
-    ORQ -.-> DQ
-    ORQ -.-> SILVER
-    ORQ -.-> GOLD
-    ORQ -.-> TRAIN
-    MON[Monitorización<br/>latencia, lag, drift, accesos] -.-> BUS
-    MON -.-> SP
-    MON -.-> MOT
+    subgraph RT["⑤a TIEMPO REAL"]
+        direction TB
+        ENR["<b>Enriquecimiento</b><br/>añade a la operación el perfil<br/>del cliente y su dispositivo"]
+    end
+
+    subgraph T["⑤b BATCH"]
+        direction TB
+        SI[("<b>Silver</b><br/>operaciones limpias y enriquecidas")]
+        GO[("<b>Gold</b><br/>perfil de cada cliente: gasto medio,<br/>países, dispositivos habituales;<br/>KPIs; dataset con etiquetas")]
+        TR["<b>Reentrenamiento</b><br/>semanal con los casos confirmados"]
+    end
+
+    subgraph D["⑥ DECISIÓN"]
+        direction TB
+        ML["<b>Modelo de fraude</b><br/>probabilidad de fraude<br/>de la operación"]
+        RU["<b>Reglas de riesgo</b><br/>score + reglas fijas<br/>→ aprobar / 2º factor / retener"]
+        RE[("<b>Resultados</b><br/>score, reglas disparadas,<br/>decisión, versión del modelo")]
+    end
+
+    subgraph C["⑦ CONSUMO"]
+        direction TB
+        ACT["<b>Respuesta al core</b><br/>aprueba o pide 2º factor"]
+        ALQ["<b>Cola de alertas</b><br/>ordenada por score × importe"]
+        AN["<b>Analistas antifraude</b><br/>revisan y deciden: fraude sí / no"]
+        DA["<b>Dashboard</b><br/>fraude, falsos positivos, latencia"]
+    end
+
+    subgraph K["⑧ CONTROL"]
+        direction TB
+        OR["<b>Orquestador</b><br/>Airflow: perfiles diarios,<br/>reentreno semanal, reintentos"]
+        MO["<b>Monitorización</b><br/>latencia por operación, retraso del bus,<br/>drift del modelo, accesos"]
+    end
+
+    CORE -- transferencias --> IS
+    CARD -- pagos --> IS
+    AUTH -- logins --> IS
+    DEV -- dispositivo e IP --> IS
+    CRM -- clientes --> IB
+    HIST -- casos --> IB
+    IS -- eventos tal cual --> BR
+    IB -- ficheros tal cual --> BR
+    IS -- operación --> CT
+    CT -- esquema OK --> DQ
+    DQ -. eventos KO .-> QU
+    QU -. reproceso .-> CT
+    DQ -- operación válida --> ENR
+    GO -- perfil del cliente --> ENR
+    ENR -- operación enriquecida --> ML
+    ENR -- operación enriquecida --> RU
+    ML -- score --> RU
+    RU -- decisión --> RE
+    RE -- respuesta en ms --> ACT
+    RE -- alerta priorizada --> ALQ
+    ALQ --> AN
+    AN -. "etiqueta: fraude sí / no" .-> GO
+    BR -- histórico diario --> SI
+    SI -- agregados por cliente --> GO
+    GO -- dataset etiquetado --> TR
+    TR -- nueva versión --> ML
+    GO --> DA
+
+    OR -. lanza .-> IB
+    OR -. lanza .-> SI
+    OR -. lanza .-> TR
+    CT -. KO .-> MO
+    MO -. vigila .-> IS
+    MO -. vigila .-> ML
+    MO -. vigila .-> RU
+
+    classDef almacen fill:#dbeafe,stroke:#1e40af
+    classDef calidad fill:#fef3c7,stroke:#b45309
+    classDef decision fill:#fce7f3,stroke:#9d174d
+    classDef consumo fill:#dcfce7,stroke:#166534
+    classDef control fill:#e5e7eb,stroke:#374151
+    class BR,QU,SI,GO,RE almacen
+    class CT,DQ calidad
+    class ML,RU,TR decision
+    class ACT,ALQ,AN,DA consumo
+    class OR,MO control
 ```
+
+**Cómo lo cuento.** Las operaciones entran por un bus de eventos porque hay que decidir antes de que se completen. Cada evento se guarda sin tocar en Bronze, se valida (lo malo va a cuarentena y los duplicados se descartan por `operacion_id`) y se enriquece con el perfil del cliente que calcula Gold cada noche. El modelo da una probabilidad de fraude y las reglas deciden: aprobar, pedir un segundo factor o retener y abrir una alerta. **Nunca bloquea solo por una anomalía.** Las alertas se ordenan por score × importe para el analista, y su decisión (fraude sí o no) es la etiqueta con la que el modelo se reentrena cada semana. La monitorización vigila la latencia, porque un sistema lento perjudica al cliente.
 
 | Componente | Qué hace | Batch / Streaming | Rol |
 | --- | --- | --- | --- |

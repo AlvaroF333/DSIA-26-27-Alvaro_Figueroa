@@ -40,21 +40,85 @@ erDiagram
 
 Importe = `unidades × precio_unitario`; las métricas por región o producto son agregaciones de `VENTA` cruzada con su dimensión.
 
-### Pipeline
+### Pipeline (el de clase: sesión 5 oct + plantilla E2E del 26 oct)
+
+Este es **el pipeline que más se ha trabajado en clase**, así que conviene saber dibujarlo de memoria con todos sus detalles.
 
 ```mermaid
 flowchart LR
-    CSV[ventas.csv] --> LOAD[loader<br/>lee el fichero]
-    LOAD --> VAL{validator<br/>columnas, tipos,<br/>unidades y precio > 0}
-    VAL -. excepción de dominio .-> ERR[(Filas rechazadas / log)]
-    VAL -- OK --> MET[metrics<br/>importe por región y producto]
-    MET --> OUT[(Informe / salida CLI)]
-    OUT --> USR[Usuario]
-    CLI[CLI python -m] -.-> LOAD
-    CI[GitHub Actions<br/>pytest + cobertura] -.-> LOAD
+    subgraph F["① FUENTE"]
+        CSV["<b>ventas.csv</b><br/>fecha, region, producto,<br/>unidades, precio_unitario, cliente_id"]
+    end
+
+    subgraph J["②-④ JOB CLI: pipeline_ventas.py"]
+        direction TB
+        LD["<b>load</b><br/>lee el CSV<br/>(única pieza que toca disco)"]
+        CT{"<b>Contrato</b><br/>REQUIRED_COLUMNS<br/>¿están todas?"}
+        TF["<b>transform</b> (función pura)<br/>quita nulos, unidades y precio ≤ 0;<br/>calcula importe; devuelve report"]
+        GT{"<b>Gate</b><br/>error_rate ≤ --max-error-rate?"}
+        SV["<b>save</b><br/>escribe en --output-dir<br/>sobrescribe: idempotente"]
+    end
+
+    subgraph S["⑤ SALIDAS"]
+        direction TB
+        CL[("<b>ventas_limpias.csv</b>")]
+        MT[("<b>metrics.json</b><br/>rows_in, rows_out, error_rate")]
+        LG[("<b>run.log</b><br/>qué pasó en cada etapa")]
+    end
+
+    subgraph C["⑥ CADENA (bash con &&)"]
+        direction TB
+        CM{"<b>check_metrics.py</b><br/>¿error_rate y rows_out OK?"}
+        NT["<b>notify_ok.sh</b><br/>publica y deja LAST_OK.txt"]
+    end
+
+    subgraph E["⑦ SERVICIO (plantilla E2E)"]
+        direction TB
+        API["<b>API</b><br/>/health: ok o degraded<br/>/analyze: contrato de salida"]
+        IA["<b>Cliente IA</b><br/>interfaz + mock por defecto<br/>real solo con AI_PROVIDER"]
+        US["<b>Usuario / demo</b>"]
+    end
+
+    subgraph K["⑧ CONTROL"]
+        direction TB
+        CR["<b>cron 02:15</b> + wrapper .sh<br/>fija repo, venv y log;<br/>set -euo pipefail"]
+        CI["<b>GitHub Actions</b><br/>pytest en cada push<br/>(controla el código)"]
+    end
+
+    CSV -- "--input" --> LD
+    LD -- DataFrame --> CT
+    CT -- columnas OK --> TF
+    CT -. "falta columna: exit 2" .-> LG
+    TF -- datos limpios + report --> GT
+    GT -- "OK: exit 0" --> SV
+    GT -. "KO: exit 1, no publica" .-> LG
+    SV --> CL
+    SV --> MT
+    SV --> LG
+    MT -- lee el JSON --> CM
+    CM -- "exit 0" --> NT
+    CL -- clean.csv --> API
+    API -- texto --> IA
+    IA -- resumen --> API
+    API -- respuesta JSON --> US
+
+    CR -. lanza cada noche .-> LD
+    CR -. "solo si exit 0" .-> CM
+    CI -. tests de transform y API .-> TF
+
+    classDef almacen fill:#dbeafe,stroke:#1e40af
+    classDef calidad fill:#fef3c7,stroke:#b45309
+    classDef consumo fill:#dcfce7,stroke:#166534
+    classDef control fill:#e5e7eb,stroke:#374151
+    class CL,MT,LG almacen
+    class CT,GT,CM calidad
+    class API,US consumo
+    class CR,CI control
 ```
 
-Correspondencia con la plantilla: loader = ingesta batch; validator = calidad; metrics = Gold/KPIs; CLI = orquestación manual; CI controla el **código**, no los datos. Falta Bronze, cuarentena real y orquestador automático.
+Las tres ideas de la sesión 5 que el profesor buscará: **se puede lanzar** (CLI con flags), **se puede diagnosticar** (exit 0/1/2, `metrics.json`, `run.log`) y **se puede relanzar sin miedo** (idempotencia + gate). Si en el examen el caso es "pequeño", este diseño escalado con Bronze/Silver/Gold y un orquestador es una respuesta muy defendible.
+
+Correspondencia con la plantilla grande: `load` = ingesta batch; contrato + `transform` + gate = calidad; `ventas_limpias.csv` = Silver; las métricas por región y producto = Gold; cron = orquestador; CI controla el **código**, no los datos. Falta Bronze (no se guarda el original) y una cuarentena con las filas rechazadas (solo se cuentan).
 
 ---
 
@@ -134,6 +198,17 @@ flowchart LR
     CIGH[GitHub Actions CI · III] -.-> TRAIN
     MON[Endpoint health y métricas · III] -.-> API
     IA -. 3 fallos seguidos: sigue sin IA .-> OUT
+
+    classDef almacen fill:#dbeafe,stroke:#1e40af
+    classDef calidad fill:#fef3c7,stroke:#b45309
+    classDef decision fill:#fce7f3,stroke:#9d174d
+    classDef consumo fill:#dcfce7,stroke:#166534
+    classDef control fill:#e5e7eb,stroke:#374151
+    class RAW,MET,CLEAN,MOD,OUT almacen
+    class VAL calidad
+    class TRAIN,PRED,IA decision
+    class API,WEB,USR consumo
+    class CRON,CIGH,MON control
 ```
 
 Cómo explicarlo con el vocabulario del examen:
